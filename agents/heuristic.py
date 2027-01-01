@@ -30,12 +30,22 @@ class GreedyHeuristicAgent:
     lookahead : int
         Maximum graph distance (hop count) considered for reachability.
         Lower = faster but myopic; higher = better but slower.
+    score : str
+        "default" — (priority*3 + snow + urgency*0.5) / (dist + 1), the
+                    Phase 1 baseline.
+        "urgency" — priority * steps_uncleared**1.5 / (dist + 1), which ranks
+                    roads by the env's own urgency penalty term. On the
+                    synthetic graph it roughly halves the penalty at medium
+                    snow, so it is the stronger baseline for RL to beat.
     """
 
-    def __init__(self, env, lookahead: int = 8):
+    def __init__(self, env, lookahead: int = 8, score: str = "default"):
+        if score not in ("default", "urgency"):
+            raise ValueError("score must be 'default' or 'urgency'")
         self.env       = env
         self.lookahead = lookahead
-        self._name     = "GreedyHeuristic"
+        self.score     = score
+        self._name     = "GreedyHeuristic" if score == "default" else "UrgencyHeuristic"
 
     def select_action(self) -> np.ndarray:
         """
@@ -82,8 +92,11 @@ class GreedyHeuristicAgent:
                 snow     = env.snow_depth[seg_idx]
                 urgency  = env.steps_uncleared[seg_idx]
 
-                # Score: higher priority + more snow + urgent + close
-                score = (priority * 3.0 + snow + urgency * 0.5) / (dist + 1.0)
+                if self.score == "urgency":
+                    score = priority * float(urgency) ** 1.5 / (dist + 1.0)
+                else:
+                    # Score: higher priority + more snow + urgent + close
+                    score = (priority * 3.0 + snow + urgency * 0.5) / (dist + 1.0)
 
                 if score > best_score:
                     best_score = score
@@ -122,7 +135,7 @@ class GreedyHeuristicAgent:
                     d = 0
                 total_distance += d + self.env.edge_lengths[seg_idx]
 
-            obs, reward, terminated, truncated, info = self.env.step(action)
+            obs, reward, terminated, truncated, info = self.env.step_segments(action)
             total_reward += reward
 
             if high_pri_step is None and info.get("high_pri_cleared", False):

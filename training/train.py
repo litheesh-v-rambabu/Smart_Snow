@@ -24,6 +24,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from env.buffalo_snow_env import BuffaloSnowEnv
+from eval.protocol import save_env_config
 
 # ── Stable-Baselines3 imports (graceful fallback) ─────────────────────
 SB3_AVAILABLE = False
@@ -105,17 +106,25 @@ def load_config(agent_name: str, config_dir: str = None) -> dict:
     return cfg
 
 
-def make_env(intensity="medium", n_trucks=3, max_steps=200, seed=0):
+def build_env_config(intensity="medium", n_trucks=3, max_steps=200, **env_kwargs):
+    """The single env config used for training, the eval callback and the
+    .env.json sidecar that eval/evaluate_seeds.py reads back."""
+    cfg = {
+        "n_trucks": n_trucks,
+        "n_zones": 10,
+        "max_steps": max_steps,
+        "snowfall_intensity": intensity,
+    }
+    cfg.update({k: v for k, v in env_kwargs.items() if v is not None})
+    return cfg
+
+
+def make_env(intensity="medium", n_trucks=3, max_steps=200, seed=0, env_config=None):
     """Factory function for creating a monitored environment."""
+    cfg = env_config or build_env_config(intensity, n_trucks, max_steps)
+
     def _init():
-        env = BuffaloSnowEnv(
-            n_trucks=n_trucks,
-            n_zones=10,
-            max_steps=max_steps,
-            snowfall_intensity=intensity,
-            seed=seed,
-        )
-        return Monitor(env)
+        return Monitor(BuffaloSnowEnv(seed=seed, **cfg))
     return _init
 
 
@@ -130,6 +139,11 @@ def train_agent(
     config_dir: str = None,
     seed: int = 42,
     eval_freq: int = 5_000,
+    env_kwargs: dict = None,
+    n_envs: int = 1,
+    init_policy: str = None,
+    run_name: str = None,
+    hparams: dict = None,
 ):
     """
     Train a single RL agent and save the model + logs.
@@ -144,29 +158,37 @@ def train_agent(
 
     agent_key = agent_name.lower().replace("-", "")
     cfg = load_config(agent_key, config_dir)
+    if hparams:
+        cfg.update(hparams)
     policy = cfg.pop("policy", "MlpPolicy")
+    env_config = build_env_config(snowfall_intensity, n_trucks, max_steps,
+                                  **(env_kwargs or {}))
+    run_name = run_name or f"{agent_key}_seed{seed}"
 
-    # ── Create environments ───────────────────────────────────────
+    # ── Create environments (train and eval share one config) ─────
     train_env = make_vec_env(
-        make_env(intensity=snowfall_intensity, n_trucks=n_trucks,
-                 max_steps=max_steps, seed=seed),
-        n_envs=1,
+        make_env(seed=seed, env_config=env_config),
+        n_envs=n_envs,
         seed=seed,
     )
-    eval_env = make_env(intensity=snowfall_intensity, n_trucks=n_trucks,
-                        max_steps=max_steps, seed=seed + 100)()
+    eval_env = make_env(seed=seed + 100, env_config=env_config)()
 
     # ── Log dirs ──────────────────────────────────────────────────
     tb_log   = os.path.join(log_dir, agent_key)
+    try:
+        import torch.utils.tensorboard  # noqa: F401
+    except ImportError:
+        tb_log = None   # SB3 refuses tensorboard_log without tensorboard installed
     save_dir = os.path.join(model_dir)
-    os.makedirs(tb_log, exist_ok=True)
+    if tb_log:
+        os.makedirs(tb_log, exist_ok=True)
     os.makedirs(save_dir, exist_ok=True)
 
     # ── Callbacks ─────────────────────────────────────────────────
     eval_callback = EvalCallback(
         eval_env,
-        best_model_save_path=os.path.join(save_dir, f"best_{agent_key}"),
-        log_path=os.path.join(log_dir, f"eval_{agent_key}"),
+        best_model_save_path=os.path.join(save_dir, f"best_{run_name}"),
+        log_path=os.path.join(log_dir, f"eval_{run_name}"),
         eval_freq=eval_freq,
         n_eval_episodes=5,
         deterministic=True,
@@ -189,6 +211,12 @@ def train_agent(
     else:
         raise ValueError(f"Unknown agent: {agent_name}. Choose from {list(AGENT_CLASSES.keys())}")
 
+    if init_policy:
+        # Warm start from a behaviour-cloned policy (training/bc_warmstart.py).
+        from training.bc_warmstart import load_policy_weights
+        load_policy_weights(model.policy, init_policy)
+        print(f"[train] Initialised policy weights from {init_policy}")
+
     # ── Train ─────────────────────────────────────────────────────
     start = time.time()
     print(f"[train] Training {agent_name.upper()} for {total_timesteps:,} timesteps …")
@@ -200,8 +228,12 @@ def train_agent(
     elapsed = time.time() - start
 
     # ── Save ──────────────────────────────────────────────────────
-    save_path = os.path.join(save_dir, f"{agent_key}_final")
+    save_path = os.path.join(save_dir, f"{run_name}_final")
     model.save(save_path)
+    save_env_config(save_path, env_config, {
+        "agent": agent_key, "seed": seed, "total_timesteps": total_timesteps,
+        "init_policy": init_policy,
+    })
     print(f"[train] Model saved to {save_path}.zip  ({elapsed:.0f}s)")
 
     metrics = {
@@ -211,6 +243,8 @@ def train_agent(
         "intensity":     snowfall_intensity,
         "n_trucks":      n_trucks,
         "seed":          seed,
+        "env_config":    env_config,
+        "save_path":     save_path + ".zip",
     }
 
     return model, metrics
@@ -245,17 +279,53 @@ if __name__ == "__main__":
     parser.add_argument("--intensity",  default="medium")
     parser.add_argument("--n_trucks",   type=int, default=3)
     parser.add_argument("--seed",       type=int, default=42)
+    parser.add_argument("--seeds",      type=int, nargs="*", default=None,
+                        help="train one model per seed, e.g. --seeds 42 43 44")
+    parser.add_argument("--max_steps",  type=int, default=200)
+    parser.add_argument("--n_envs",     type=int, default=1)
+    parser.add_argument("--eval_freq",  type=int, default=5_000)
     parser.add_argument("--log_dir",    default="logs")
     parser.add_argument("--model_dir",  default="models")
+    parser.add_argument("--clearance_mode", action="store_true",
+                        help="static snow, urgency_coef 0.0005, clearance weight 5.0")
+    parser.add_argument("--static_snow", action="store_true")
+    parser.add_argument("--urgency_coef", type=float, default=None)
+    parser.add_argument("--clearance_reward_weight", type=float, default=None)
+    parser.add_argument("--extended_obs", action="store_true",
+                        help="add truck zones + high-pri fraction to the observation")
+    parser.add_argument("--action_mode", choices=["segment", "zone"], default=None,
+                        help="zone: each truck picks a zone, env picks the segment")
+    parser.add_argument("--ent_coef", type=float, default=None)
+    parser.add_argument("--init_policy", default=None,
+                        help="policy weights from training/bc_warmstart.py")
     args = parser.parse_args()
 
-    model, metrics = train_agent(
-        agent_name=args.agent,
-        total_timesteps=args.timesteps,
-        snowfall_intensity=args.intensity,
-        n_trucks=args.n_trucks,
-        seed=args.seed,
-        log_dir=args.log_dir,
-        model_dir=args.model_dir,
-    )
-    print(json.dumps({k: v for k, v in metrics.items() if k != "model"}, indent=2))
+    env_kwargs = {
+        "static_snow": True if (args.static_snow or args.clearance_mode) else None,
+        "urgency_coef": args.urgency_coef if args.urgency_coef is not None
+                        else (0.0005 if args.clearance_mode else None),
+        "clearance_reward_weight": args.clearance_reward_weight
+                        if args.clearance_reward_weight is not None
+                        else (5.0 if args.clearance_mode else None),
+        "extended_obs": True if args.extended_obs else None,
+        "action_mode": args.action_mode,
+    }
+    hparams = {"ent_coef": args.ent_coef} if args.ent_coef is not None else None
+
+    for seed in (args.seeds or [args.seed]):
+        model, metrics = train_agent(
+            agent_name=args.agent,
+            total_timesteps=args.timesteps,
+            snowfall_intensity=args.intensity,
+            n_trucks=args.n_trucks,
+            max_steps=args.max_steps,
+            seed=seed,
+            log_dir=args.log_dir,
+            model_dir=args.model_dir,
+            eval_freq=args.eval_freq,
+            env_kwargs=env_kwargs,
+            n_envs=args.n_envs,
+            init_policy=args.init_policy,
+            hparams=hparams,
+        )
+        print(json.dumps({k: v for k, v in metrics.items() if k != "model"}, indent=2))
