@@ -82,8 +82,10 @@ pytest tests/ -v
 
 Expected output:
 ```
-17 passed in ~1s
+35 passed in a few seconds
 ```
+
+The last test needs `stable-baselines3`; it is skipped without it.
 
 ---
 
@@ -169,6 +171,22 @@ Run all cells top to bottom. The notebook covers:
 4. RL training pipeline overview
 5. Result visualisations
 6. Next steps
+
+---
+
+### Step 6 — Multi-seed evaluation, warm start and fleet sweep
+
+See [docs/NEXT_STEPS.md](docs/NEXT_STEPS.md) for what these show. In short:
+models now save their env config next to the `.zip`, evaluation scores them in
+that same mode, and the env reports passable-road metrics plus a per-component
+reward breakdown.
+
+```bash
+python3 eval/evaluate_seeds.py --models models/ppo_seed42_final.zip --mode both \
+    --urgency_heuristic --random --episodes 10
+python3 training/bc_warmstart.py --action_mode zone --finetune_steps 20000 --scratch_control
+python3 eval/fleet_sweep.py --intensities high blizzard --trucks 3 8 15 30 60
+```
 
 ---
 
